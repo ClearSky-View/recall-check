@@ -4,6 +4,7 @@ const $ = id => document.getElementById(id);
 const FORMATS = ['ean_13', 'ean_8', 'upc_a', 'upc_e'];
 const LIB = 'https://cdn.jsdelivr.net/npm/barcode-detector@3.2.6/dist/iife/ponyfill.js';
 const LIB_HASH = 'sha256-PjMnuFjBw7RXuzDJyLbJJ2R9NNyfFeu/NqdJ85lbKWw=';
+const ENGINE = ['cdn', 'fastly'].map(h => `https://${h}.jsdelivr.net/npm/zxing-wasm@3.1.9/dist/reader/zxing_reader.wasm`);
 let data, ix, detector, stream, turn = 0;
 
 // Text is always inserted as text, never as HTML.
@@ -33,18 +34,68 @@ async function load() {
 }
 
 // ---------- barcode reading ----------
+// A drawn EAN-13 barcode, used to prove a reader works before relying on it.
+const TEST_CODE = '4006381333931';
+function testImage() {
+  const L = ['0001101', '0011001', '0010011', '0111101', '0100011', '0110001', '0101111', '0111011', '0110111', '0001011'];
+  const R = L.map(p => [...p].map(b => 1 - b).join('')), G = R.map(p => [...p].reverse().join(''));
+  const d = [...TEST_CODE].map(Number), sides = 'LGLLGG'; // pattern for a leading 4
+  const bits = '101' + d.slice(1, 7).map((n, i) => (sides[i] === 'L' ? L : G)[n]).join('') + '01010' + d.slice(7).map(n => R[n]).join('') + '101';
+  const c = el('canvas', { width: 400, height: 200 }), g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, 400, 200);
+  g.fillStyle = '#000'; [...bits].forEach((b, i) => b === '1' && g.fillRect(58 + i * 3, 30, 3, 140));
+  return c;
+}
+const works = async det => (await det.detect(testImage())).some(h => h.rawValue === TEST_CODE);
+const limit = (promise, ms) => Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error('timed out')), ms))]);
+
+// The reader's engine is fetched here, not through the service worker, which can be
+// unreliable for this in iPhone home-screen apps. A copy is kept for offline use.
+async function engine() {
+  const store = await window.caches?.open('recall-check-reader').catch(() => null);
+  const saved = await store?.match(ENGINE[0]).catch(() => null);
+  if (saved) return saved.arrayBuffer();
+  let error;
+  for (const url of ENGINE) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error('status ' + res.status);
+      const bytes = await res.arrayBuffer();
+      await store?.put(ENGINE[0], new Response(bytes.slice(0))).catch(() => {});
+      return bytes;
+    } catch (e) { error = e; }
+  }
+  throw error;
+}
+
 async function getDetector() {
   if (detector) return detector;
-  if ('BarcodeDetector' in window) {
-    const ok = await BarcodeDetector.getSupportedFormats().catch(() => []);
-    if (FORMATS.every(f => ok.includes(f))) return (detector = new BarcodeDetector({ formats: FORMATS }));
+  if ('BarcodeDetector' in window) { // some iPhones offer one that does not work
+    try {
+      const native = new BarcodeDetector({ formats: FORMATS });
+      if (await limit(works(native), 2000)) return (detector = native);
+    } catch { /* use the library instead */ }
   }
-  if (!window.BarcodeDetectionAPI) {
-    await new Promise((resolve, reject) => document.head.append(el('script', {
-      src: LIB, integrity: LIB_HASH, crossOrigin: 'anonymous', onload: resolve, onerror: () => reject(new Error('library')),
-    })));
+  let step = 'download';
+  try {
+    if (!window.BarcodeDetectionAPI) {
+      await new Promise((resolve, reject) => document.head.append(el('script', {
+        src: LIB, integrity: LIB_HASH, crossOrigin: 'anonymous', onload: resolve, onerror: () => reject(new Error('script blocked')),
+      })));
+    }
+    const api = window.BarcodeDetectionAPI;
+    const wasmBinary = await engine();
+    step = 'start';
+    await api.prepareZXingModule({ overrides: { wasmBinary }, fireImmediately: true });
+    const own = new api.BarcodeDetector({ formats: FORMATS });
+    step = 'self-test';
+    if (!await works(own)) throw new Error('test barcode not read');
+    return (detector = own);
+  } catch (e) {
+    window.BarcodeDetectionAPI?.purgeZXingModule(); // so the next tap really retries
+    if (step !== 'download') await window.caches?.delete('recall-check-reader').catch(() => {});
+    throw Object.assign(new Error(`${step}: ${e?.message || e}`), { reader: true });
   }
-  return (detector = new window.BarcodeDetectionAPI.BarcodeDetector({ formats: FORMATS }));
 }
 
 function stopCamera() {
@@ -78,9 +129,13 @@ async function scan() {
       $('torch').onclick = () => track.applyConstraints({ advanced: [{ torch: (on = !on) }] });
     }
     // Two identical reads in a row guard against a misread digit.
-    let last = '';
+    let last = '', fails = 0;
     while (me === turn && stream) {
-      const hits = await det.detect($('video')).catch(() => []);
+      const hits = await det.detect($('video')).then(h => (fails = 0, h), e => {
+        if (++fails < 25) return []; // the first frames can fail while the camera warms up
+        detector = null;
+        throw Object.assign(new Error('reading: ' + e.message), { reader: true });
+      });
       if (me !== turn) return;
       const hit = hits.find(h => canonical(h.rawValue, h.format).length);
       if (hit && hit.rawValue === last) {
@@ -95,10 +150,25 @@ async function scan() {
     if (me !== turn) return;
     stopCamera();
     const why = e.name === 'NotAllowedError' ? 'Camera access is blocked. Allow the camera for this site in your browser settings, or take a photo instead.'
-      : e.message === 'library' ? 'The barcode reader could not load. Check your connection and try again.'
-      : 'The camera could not start. Try taking a photo of the barcode instead.';
+      : e.reader ? readerProblem(e)
+      : `The camera could not start. Try taking a photo of the barcode instead. (${e.name}: ${e.message})`;
     show(verdict('', 'Can’t scan right now', why));
   }
+}
+
+const readerProblem = e => `The barcode reader isn’t working. Check your connection and try again, or type the barcode number. (${e.message})`;
+
+// Drawn to a canvas so large phone photos are turned upright and scaled down.
+async function photoCanvas(file) {
+  const src = URL.createObjectURL(file);
+  try {
+    const img = el('img', { src });
+    await img.decode();
+    const k = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = el('canvas', { width: Math.round(img.naturalWidth * k), height: Math.round(img.naturalHeight * k) });
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    return c;
+  } finally { URL.revokeObjectURL(src); }
 }
 
 async function readPhoto(file) {
@@ -106,12 +176,11 @@ async function readPhoto(file) {
   show(verdict('', 'Reading photo…'));
   try {
     const det = await getDetector();
-    const bmp = await createImageBitmap(file);
-    const hit = (await det.detect(bmp)).find(h => canonical(h.rawValue, h.format).length);
+    const hit = (await det.detect(await photoCanvas(file))).find(h => canonical(h.rawValue, h.format).length);
     if (hit) return checkBarcode(hit.rawValue, hit.format);
     show(verdict('', 'No barcode found in the photo', 'Move closer, avoid glare, and fit the whole barcode in the picture. You can also type the number.'));
-  } catch {
-    show(verdict('', 'The photo could not be read', 'Check your connection and try again, or type the barcode number.'));
+  } catch (e) {
+    show(verdict('', 'The photo could not be read', e.reader ? readerProblem(e) : `Try another photo, or type the barcode number. (${e.name}: ${e.message})`));
   }
 }
 

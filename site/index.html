@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en-CA">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net 'wasm-unsafe-eval'; connect-src 'self' https://cdn.jsdelivr.net https://fastly.jsdelivr.net https://world.openfoodfacts.org; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self'">
+<meta name="referrer" content="no-referrer">
+<title>Recall Check</title>
+<meta name="theme-color" content="#f5f6f3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#121715" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Recall Check">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>Recall Check</h1>
+    <p id="status" role="status">Loading Canadian recall data…</p>
+  </header>
+
+  <section id="controls">
+    <button id="scan" class="primary" disabled>Scan a barcode</button>
+    <label id="photoLabel" class="button">Take a photo of a barcode
+      <input id="photo" type="file" accept="image/*" capture="environment" disabled>
+    </label>
+    <form id="search">
+      <label for="q">Or type a brand, product, barcode or DIN</label>
+      <div class="row">
+        <input id="q" type="search" autocomplete="off" enterkeyhint="search" placeholder="e.g. Cadbury Oreo">
+        <button>Search</button>
+      </div>
+    </form>
+  </section>
+
+  <section id="result" aria-live="polite" tabindex="-1"></section>
+  <section id="history"></section>
+
+  <footer>
+    <p>Recall information comes from the Government of Canada’s Recalls and Safety Alerts. This is an unofficial
+      personal tool. It covers food, consumer and health products, not vehicles or medical devices. Many notices list no
+      barcode, so “no recall found” is not proof that an item is safe.</p>
+    <p>If a barcode isn’t in a recall, the number is sent to Open Food Facts to find the product’s name. Nothing else
+      leaves your phone.</p>
+    <p><a href="https://recalls-rappels.canada.ca/en" target="_blank" rel="noopener">Official recalls site</a></p>
+  </footer>
+</main>
+
+<dialog id="camera" aria-label="Barcode scanner">
+  <video id="video" playsinline muted></video>
+  <div class="frame" aria-hidden="true"></div>
+  <p id="hint">Hold the barcode inside the frame</p>
+  <div class="bar">
+    <button id="torch" hidden>Light</button>
+    <button id="cancel">Cancel</button>
+  </div>
+</dialog>
+<script type="module" src="app.js"></script>
+</body>
+</html>
